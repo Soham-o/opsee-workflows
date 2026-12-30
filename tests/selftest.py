@@ -73,7 +73,7 @@ def main() -> None:
 
     print("genuine evidence from somebody else")
     with tempfile.TemporaryDirectory() as tmp:
-        sh("gh", "release", "download", "--repo", "cli/cli", "--pattern", "gh_*_checksums.txt", "--dir", tmp)
+        sh("gh", "release", "download", "--repo", "cli/cli", "--pattern", "gh_*_linux_amd64.tar.gz", "--dir", tmp)
         file = next(pathlib.Path(tmp).iterdir())
         found = json.loads(sh("gh", "attestation", "verify", str(file), "--repo", "cli/cli", "--format", "json"))
     ours = v.Expected("ghcr.io/o/app", "sha256:" + "a" * 64, "o/app", "42", "b" * 40, frozenset({"c" * 40}))

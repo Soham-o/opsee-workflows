@@ -1,0 +1,281 @@
+name: Release build
+
+# The only build OP.see trusts. It tests one demo service, builds one image, starts it, and
+# publishes exactly the image that was tested.
+#
+# Callers pin this file by full commit SHA. Application code never runs in a job that can write.
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name, for example "orders"
+        type: string
+        required: true
+      dockerfile:
+        description: Path of the Dockerfile inside the repository
+        type: string
+        default: Dockerfile
+    outputs:
+      image:
+        description: Published image without a tag. Empty if nothing was published
+        value: ${{ jobs.publish.outputs.image }}
+      digest:
+        description: Published digest. Empty if nothing was published
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  check-request:
+    name: Check request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check caller and inputs
+        id: check-request
+        env:
+          SERVICE: ${{ inputs.service }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          REPOSITORY: ${{ github.repository }}
+          ALLOWED: opsee-demo-orders opsee-demo-payments
+        run: |
+          # Stops mistakes early. It is not a security control: anyone can copy this file.
+          # OP.see decides which repositories and which commit of this workflow it trusts.
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$SERVICE" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || fail "invalid service name"
+          [[ "$DOCKERFILE" =~ ^[A-Za-z0-9._/-]+$ && "$DOCKERFILE" != /* && "$DOCKERFILE" != *..* ]] \
+            || fail "invalid Dockerfile path"
+          name="${REPOSITORY#*/}"
+          [[ " $ALLOWED " == *" $name "* ]] || fail "this repository is not on the list"
+          [[ "$name" == "opsee-demo-$SERVICE" ]] || fail "service does not match the repository"
+
+  test:
+    name: Lint, types and tests
+    needs: check-request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that references are pinned
+        id: check-pins
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          bad=0
+          while IFS= read -r line; do
+            [[ "$line" =~ uses:[[:space:]]*(\./|[^@[:space:]]+@[0-9a-f]{40}([[:space:]]|$)) ]] && continue
+            echo "::error::not pinned to a full commit: $line"; bad=1
+          done < <(grep -rhE '^[[:space:]]*(-[[:space:]]+)?uses:' .github/workflows)
+          grep -qE '^ARG BASE_IMAGE=[^[:space:]]+@sha256:[0-9a-f]{64}$' "$DOCKERFILE" \
+            || { echo "::error::base image is not pinned by digest"; bad=1; }
+          while IFS= read -r line; do
+            [[ "$line" =~ ^FROM\ \$\{BASE_IMAGE\}(\ AS\ [a-z]+)?$ ]] && continue
+            echo "::error::every stage must start from BASE_IMAGE: $line"; bad=1
+          done < <(grep -iE '^[[:space:]]*FROM[[:space:]]' "$DOCKERFILE")
+          exit "$bad"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked tools
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
+      - run: ruff format --check .
+      - run: ruff check .
+      - run: mypy
+      - run: pytest --cov --junitxml=reports/junit.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-report
+          path: reports/junit.xml
+          retention-days: 7
+          if-no-files-found: error
+
+  image:
+    name: Build and start image
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      archive-sha256: ${{ steps.save.outputs.sha256 }}
+    env:
+      IMAGE: opsee-build:${{ github.sha }}
+      SERVICE: ${{ inputs.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        id: build
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          docker build --file "$DOCKERFILE" --tag "$IMAGE" \
+            --build-arg "APP_COMMIT=$COMMIT" --build-arg "APP_VERSION=0.1.0+${COMMIT:0:12}" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.revision=$COMMIT" .
+      - name: Start it the way Kubernetes will
+        id: smoke
+        run: |
+          user="$(docker image inspect --format '{{.Config.User}}' "$IMAGE")"
+          [[ "$user" =~ ^[1-9][0-9]*(:[1-9][0-9]*)?$ ]] || { echo "::error::image runs as '$user'"; exit 1; }
+          container="$(docker run --detach --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --memory 96m --pids-limit 64 \
+            --publish 127.0.0.1::8080 "$IMAGE")"
+          trap 'docker logs "$container"; docker rm --force "$container" >/dev/null' EXIT
+          address="$(docker port "$container" 8080/tcp)"
+          for _ in $(seq 30); do
+            curl --fail --silent --max-time 2 "http://$address/readyz" >/dev/null && break
+            sleep 1
+          done
+          curl --fail --silent --show-error --max-time 2 "http://$address/healthz" >/dev/null
+          curl --fail --silent --show-error --max-time 2 "http://$address/version" \
+            | jq --exit-status --arg s "$SERVICE" '.service == $s and .fault_mode == "none"'
+          docker stats --no-stream --format 'memory: {{.MemUsage}}' "$container"
+      - name: Save the tested image
+        id: save
+        run: |
+          docker save "$IMAGE" --output image.tar
+          echo "sha256=$(sha256sum image.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+
+  publish:
+    name: Publish by digest
+    needs: image
+    # Only a push to the default branch publishes. Pull requests stop before this job.
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write # push the image to GHCR
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - name: Check that this is the tested image
+        id: verify
+        env:
+          EXPECTED: ${{ needs.image.outputs.archive-sha256 }}
+        run: |
+          # Artifacts can be replaced by other jobs in the caller's run. Job outputs cannot.
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no expected hash"; exit 1; }
+          echo "$EXPECTED  image.tar" | sha256sum --check --strict
+      - name: Push
+        id: push
+        env:
+          LOCAL: opsee-build:${{ github.sha }}
+          COMMIT: ${{ github.sha }}
+          OWNER: ${{ github.repository_owner }}
+          SERVICE: ${{ inputs.service }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+          REGISTRY: ghcr.io
+        run: |
+          image="$REGISTRY/${OWNER,,}/opsee-demo-$SERVICE"
+          trap 'docker logout "$REGISTRY" >/dev/null' EXIT
+          echo "$TOKEN" | docker login "$REGISTRY" --username "$ACTOR" --password-stdin
+          docker load --input image.tar
+          docker tag "$LOCAL" "$image:sha-$COMMIT"
+          docker push "$image:sha-$COMMIT"
+          digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$LOCAL" \
+            | sed -n "s|^$image@||p" | head -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest after push"; exit 1; }
+          { echo "image=$image"; echo "digest=$digest"; } >> "$GITHUB_OUTPUT"
+          echo "Published \`$image@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # TEMPORARY, first CI check only. It reports and never blocks, and it is not evidence.
+  # Phase 2 replaces it with the enforced policy `critical_vulnerabilities: block`.
+  vulnerability-report:
+    name: Vulnerability report (temporary, does not block)
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read # pull the image that was just published
+    env:
+      # Trivy 0.77.0, linux/amd64. A container pinned by digest, not trivy-action, whose tags
+      # were hijacked in March 2026 (ADR-008).
+      TRIVY: ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c
+      PUBLISHED: ${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pull the published image by digest
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+          REGISTRY: ghcr.io
+        run: |
+          trap 'docker logout "$REGISTRY" >/dev/null' EXIT
+          echo "$TOKEN" | docker login "$REGISTRY" --username "$ACTOR" --password-stdin
+          docker pull "$PUBLISHED"
+          mkdir scan
+          docker save "$PUBLISHED" --output scan/published.tar
+      - name: Scan the published image and its base image
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          # The scanner gets no token and no Docker socket. A scanner error still fails the job.
+          base="$(sed -n 's/^ARG BASE_IMAGE=//p' "$DOCKERFILE")"
+          [[ "$base" =~ ^[A-Za-z0-9./:_-]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad base image"; exit 1; }
+          trivy() {
+            docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+              --volume "$PWD/scan:/scan" "$TRIVY" image --cache-dir /scan/cache --scanners vuln \
+              --format json --exit-code 0 "$@"
+          }
+          trivy --output /scan/published.json --input /scan/published.tar
+          trivy --output /scan/base.json "$base"
+      - name: Count by severity
+        id: count
+        run: |
+          count() {
+            jq --raw-output --exit-status '
+              if .SchemaVersion != 2 or (.Results | type) != "array" then error("not a Trivy report") else . end
+              | [.Results[].Vulnerabilities[]?] | unique_by([.VulnerabilityID, .PkgName]) as $all
+              | ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+              | map(. as $s | [$all[] | select(.Severity == $s)]
+                    | "\($s) \(length) (fix available: \(map(select((.FixedVersion // "") != "")) | length))")
+              | join(", ") + ". Distinct advisories: \($all | map(.VulnerabilityID) | unique | length)"' "$1"
+          }
+          for name in base published; do
+            line="$(count "scan/$name.json")"
+            echo "::notice title=Vulnerabilities, $name image::$line"
+            echo "- **$name image:** $line" >> "$GITHUB_STEP_SUMMARY"
+            jq --raw-output '[.Results[].Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")]
+              | unique_by([.VulnerabilityID, .PkgName]) | sort_by(.Severity)[]
+              | "\(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) status=\(.Status // "?") fix=\(.FixedVersion // "none")"' \
+              "scan/$name.json"
+          done
+          echo "::warning title=Temporary report::This result does not approve the image. Phase 2 blocks critical vulnerabilities."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vulnerability-report
+          path: scan/*.json
+          retention-days: 30
+          if-no-files-found: error

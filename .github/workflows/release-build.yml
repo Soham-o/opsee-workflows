@@ -303,7 +303,7 @@ jobs:
             scan/image.json > evidence/vulnerabilities.json
           cp scan/sbom.cdx.json evidence/sbom.cdx.json
           jq --raw-output '.interpreter | "Python \(.version):", (.findings[] | "  \(.severity) \(.id) fix=\(.fixed)")' evidence/scan.json
-          jq --raw-output '.Results[] | .Vulnerabilities[] | select(.Severity | IN("CRITICAL", "HIGH", "UNKNOWN"))
+          jq --raw-output '.Results[] | .Vulnerabilities[]
             | "  \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) fix=\(.FixedVersion // "none")"' evidence/vulnerabilities.json
           jq --raw-output '.Results[]? | .Target as $t | .Secrets[]? | "::error::secret found: \(.RuleID) in \($t)"' \
             scan/image.json scan/source.json

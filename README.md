@@ -7,15 +7,49 @@ The reusable workflow that builds every OP.see demo service. OP.see trusts build
 | Check request | No | Validates the caller and inputs |
 | Lint, types and tests | No | Checks that references are pinned, then tests |
 | Build and start image | No | Builds once, starts it read-only and without root, saves it |
+| Scan and policy | No | Scans the image and the source with Trivy, writes the SBOM, applies the policy. **A blocked build ends here** |
 | Publish by digest | Packages | On the default branch only: checks the hash, then pushes that same image |
-| Vulnerability report | No | **Temporary.** Scans the published digest and its base image. Reports only, never blocks |
+| Sign evidence | Signatures | Runs no application code. Signs provenance, SBOM, test result and scan result for the published digest |
 
-**Calling it.** Use the full commit SHA, never a tag or branch:
+## Scan policy
+
+| Finding | Decision |
+|---|---|
+| Critical vulnerability, or a secret | **Blocked.** Not published |
+| High or unrated vulnerability, or a high configuration finding | **Needs approval.** Published and marked; OP.see asks for the approval |
+| Anything else | Clear |
+
+"Needs approval" is not an approval. An empty or unreadable report fails the build. Trivy does not see a Python interpreter that was compiled into the base image, only installed packages.
+
+## Calling it
+
+Use the full commit SHA, never a tag or branch:
 
 ```yaml
-uses: Soham-o/opsee-workflows/.github/workflows/release-build.yml@<40-character commit>
+jobs:
+  release-build:
+    uses: Soham-o/opsee-workflows/.github/workflows/release-build.yml@<40-character commit>
+    permissions:
+      contents: read
+      packages: write # used only by "Publish by digest"
+      id-token: write # used only by "Sign evidence"
+      attestations: write # used only by "Sign evidence"
 ```
 
-Anyone can call a public reusable workflow. OP.see therefore also checks which repository was built and which commit of this workflow signed the result.
+Anyone can call a public reusable workflow. A valid signature therefore does not make an image ours.
 
-**Not here yet:** enforced scanning, SBOM and signed attestations. They are Phase 2. The vulnerability report above does not approve an image; Phase 2 replaces it with a policy that blocks critical vulnerabilities.
+## Checking the evidence
+
+`tools/verify_evidence.py` accepts an image only if all four signed statements come from this workflow, at a reviewed commit, on a GitHub-hosted runner, for the registered repository, branch, commit and digest. The workflow **Verify evidence** runs it with read access only and shows that each changed value is refused.
+
+**Signatures are public and permanent.** They are written to Sigstore's transparency log and name the repository, workflow and commit.
+
+## Work on it
+
+```bash
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install --require-hashes -r requirements-dev.txt
+ruff format --check . && ruff check . && mypy && pytest
+```
+
+`tests/selftest.py` needs Docker and runs in CI: it builds a deliberately vulnerable image, plants a secret, and checks a stranger's genuine signature. All three must be refused. Nothing it builds is published.

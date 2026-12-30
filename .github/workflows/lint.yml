@@ -1,0 +1,71 @@
+name: Lint
+
+# Checks the trusted workflow itself. Holds no secret and no write access, and publishes nothing.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  lint:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked tools
+        env:
+          RELEASE: https://github.com/rhysd/actionlint/releases/download/v1.7.12
+          ARCHIVE: actionlint_1.7.12_linux_amd64.tar.gz
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$ARCHIVE" "$RELEASE/$ARCHIVE"
+          (cd "$RUNNER_TEMP" && sha256sum --check --strict) < tools/actionlint.sha256
+          tar --extract --gzip --file "$RUNNER_TEMP/$ARCHIVE" --directory "$RUNNER_TEMP" actionlint
+      - run: |
+          "$RUNNER_TEMP/actionlint"
+      - run: zizmor --offline --persona pedantic .
+      - run: ruff format --check .
+      - run: ruff check .
+      - run: mypy
+      - run: pytest
+
+  self-test:
+    name: Policy self-test
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
+      - name: Bad images and foreign evidence must be refused
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: tools:tests
+        run: |
+          python tests/selftest.py

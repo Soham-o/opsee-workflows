@@ -65,6 +65,7 @@ def main() -> None:
     check("because of the package that was planted", any(x["Severity"] == "CRITICAL" for x in planted), planted)
 
     print("planted secret")
+    sh("docker", "pull", "--quiet", BASE)
     planted_text = "ghp_" + "".join(random.choices(string.ascii_letters + string.digits, k=36))  # noqa: S311
     code, scan, text, _ = scanned(BASE, planted_text)
     check("a secret blocks the build", code != 0 and "secrets_found" in scan["blocked_by"], scan)

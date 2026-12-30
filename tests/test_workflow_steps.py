@@ -31,8 +31,21 @@ def vuln(number: int, severity: str, fixed: str = "") -> dict[str, str]:
     return {"VulnerabilityID": f"CVE-{number}", "PkgName": "p", "Severity": severity, "FixedVersion": fixed}
 
 
+def grype(number: int, severity: str, name: str = "python") -> dict[str, Any]:
+    """Only findings about the interpreter count here. Trivy covers the packages."""
+    return {
+        "artifact": {"name": name, "type": "binary"},
+        "vulnerability": {"id": f"CVE-{number}", "severity": severity, "fix": {}},
+    }
+
+
 def policy(
-    tmp: pathlib.Path, vulns: list[Any], secrets: int = 0, config: tuple[str, ...] = (), **replace: Any
+    tmp: pathlib.Path,
+    vulns: list[Any],
+    secrets: int = 0,
+    config: tuple[str, ...] = (),
+    interpreter: tuple[str, ...] = (),
+    **replace: Any,
 ) -> tuple[int, str, dict[str, str]]:
     (tmp / "scan").mkdir()
     packages = {"Class": "os-pkgs", "Target": "x", "Type": "debian", "Vulnerabilities": vulns}
@@ -43,6 +56,8 @@ def policy(
         "image": {"SchemaVersion": 2, "ArtifactName": "i", "Results": [packages, secret]},
         "source": {"SchemaVersion": 2, "ArtifactName": "s", "Results": [failed]},
         "sbom.cdx": {"bomFormat": "CycloneDX", "components": [{"name": "x"}]},
+        "grype": {"matches": [grype(4, s) for s in interpreter] + [grype(5, "Critical", "bash")]},
+        "grype.cdx": {"components": [{"name": "python", "version": "3.12.16"}]},
         **{k.replace("_", "."): v for k, v in replace.items()},
     }
     for name, content in files.items():
@@ -84,11 +99,27 @@ def test_policy(
         ({"source": {}}, "not a Trivy report"),
         ({"image": {"SchemaVersion": 2, "ArtifactName": "i", "Results": []}}, "no packages were found"),
         ({"sbom_cdx": {"bomFormat": "CycloneDX", "components": []}}, "SBOM is empty"),
+        ({"grype_cdx": {"components": []}}, "interpreter was not found"),
     ],
 )
 def test_an_empty_report_is_never_clear(tmp_path: pathlib.Path, replace: dict[str, Any], why: str) -> None:
     code, log, outputs = policy(tmp_path, [], **replace)
     assert code != 0 and why in log and "decision" not in outputs
+
+
+@pytest.mark.parametrize(
+    ("severity", "decision"),
+    [
+        ("Critical", "blocked"),
+        ("High", "needs_approval"),
+        ("Unknown", "needs_approval"),
+        ("Medium", "clear"),
+        ("Negligible", "clear"),
+    ],
+)
+def test_the_python_interpreter_follows_the_same_policy(tmp_path: pathlib.Path, severity: str, decision: str) -> None:
+    _, _, outputs = policy(tmp_path, [], interpreter=(severity,))
+    assert outputs["decision"] == decision
 
 
 def test_signing_refuses_replaced_evidence(tmp_path: pathlib.Path) -> None:

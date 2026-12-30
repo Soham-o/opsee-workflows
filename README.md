@@ -7,7 +7,7 @@ The reusable workflow that builds every OP.see demo service. OP.see trusts build
 | Check request | No | Validates the caller and inputs |
 | Lint, types and tests | No | Checks that references are pinned, then tests |
 | Build and start image | No | Builds once, starts it read-only and without root, saves it |
-| Scan and policy | No | Scans the image and the source with Trivy, writes the SBOM, applies the policy. **A blocked build ends here** |
+| Scan and policy | No | Scans the image and the source with Trivy and the Python interpreter with Grype, writes the SBOM, applies the policy. **A blocked build ends here** |
 | Publish by digest | Packages | On the default branch only: checks the hash, then pushes that same image |
 | Sign evidence | Signatures | Runs no application code. Signs provenance, SBOM, test result and scan result for the published digest |
 
@@ -19,7 +19,7 @@ The reusable workflow that builds every OP.see demo service. OP.see trusts build
 | High or unrated vulnerability, or a high configuration finding | **Needs approval.** Published and marked; OP.see asks for the approval |
 | Anything else | Clear |
 
-"Needs approval" is not an approval. An empty or unreadable report fails the build. Trivy does not see a Python interpreter that was compiled into the base image, only installed packages.
+"Needs approval" is not an approval. An empty or unreadable report fails the build. Trivy covers packages; Grype covers the Python interpreter compiled into the base image. The build fails if Grype cannot find it.
 
 ## Calling it
 

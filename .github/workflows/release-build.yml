@@ -228,8 +228,11 @@ jobs:
           # Trivy 0.77.0, linux/amd64. A container pinned by digest, not trivy-action, whose tags
           # were hijacked in March 2026 (ADR-008).
           TRIVY: ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c
+          # Grype 0.124.0, linux/amd64. Trivy does not see a Python interpreter that was compiled
+          # into the base image; Grype recognises the program itself.
+          GRYPE: anchore/grype@sha256:e72590ff907be4f2353bed8c985e3dec8f72cf410c443a5ef65e14c8fdeebeb4
         run: |
-          # The scanner gets no token and no Docker socket. A scanner error fails the job.
+          # The scanners get no token and no Docker socket. A scanner error fails the job.
           trivy() {
             docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
               --volume "$PWD/scan:/scan" --volume "$PWD/source:/source:ro" "$TRIVY" \
@@ -238,6 +241,10 @@ jobs:
           trivy image --scanners vuln,secret --format json --output /scan/image.json --input /scan/image.tar
           trivy fs --scanners secret,misconfig --format json --output /scan/source.json /source
           trivy image --format cyclonedx --output /scan/sbom.cdx.json --input /scan/image.tar
+          docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --volume "$PWD/scan:/scan" --env GRYPE_DB_CACHE_DIR=/scan/grype --env TMPDIR=/scan \
+            --env GRYPE_CHECK_FOR_APP_UPDATE=false "$GRYPE" docker-archive:/scan/image.tar \
+            --output json=/scan/grype.json --output cyclonedx-json=/scan/grype.cdx.json
       - name: Apply the scan policy
         id: policy
         env:
@@ -255,11 +262,18 @@ jobs:
             scan/image.json >/dev/null || { echo "::error::no packages were found in the image"; exit 1; }
           jq --exit-status '.bomFormat == "CycloneDX" and (.components | length > 0)' scan/sbom.cdx.json >/dev/null \
             || { echo "::error::the SBOM is empty"; exit 1; }
-          jq --null-input --sort-keys --arg archive "$ARCHIVE" \
-            --slurpfile image scan/image.json --slurpfile source scan/source.json '
+          python="$(jq --raw-output '[.components[]? | select(.name == "python") | .version] | unique | join(",")' scan/grype.cdx.json)"
+          [[ "$python" =~ ^3\.[0-9]+\.[0-9]+ ]] || { echo "::error::the Python interpreter was not found by Grype"; exit 1; }
+          jq --null-input --sort-keys --arg python "$python" --arg archive "$ARCHIVE" \
+            --slurpfile image scan/image.json --slurpfile source scan/source.json --slurpfile grype scan/grype.json '
             def rows(f): [.[0].Results[]? | f[]?];
             def fixable: map(select((.FixedVersion // "") != "")) | length;
-            ($image | rows(.Vulnerabilities) | unique_by([.VulnerabilityID, .PkgName])) as $v
+            def level: ascii_upcase | if . == "NEGLIGIBLE" then "LOW" else . end;
+            ($grype[0].matches | map(select(.artifact.name == "python" and .artifact.type == "binary")
+              | {VulnerabilityID: .vulnerability.id, PkgName: "python (interpreter)",
+                 Severity: (.vulnerability.severity | level),
+                 FixedVersion: ((.vulnerability.fix.versions // []) | join(", "))})) as $interpreter
+            | (($image | rows(.Vulnerabilities)) + $interpreter | unique_by([.VulnerabilityID, .PkgName])) as $v
             | (($image | rows(.Secrets) | length) + ($source | rows(.Secrets) | length)) as $secrets
             | ($source | rows(.Misconfigurations)
                 | map(select(.Status == "FAIL" and (.Severity | IN("HIGH", "CRITICAL"))))) as $config
@@ -278,7 +292,9 @@ jobs:
                            elif ($approve | length) > 0 then "needs_approval" else "clear" end),
                 blocked_by: $block, approval_for: $approve,
                 vulnerabilities: $n, secrets: $secrets, config_high: ($config | map(.ID) | unique),
-                scanner: {name: "trivy", version: "0.77.0", scanned_at: $image[0].CreatedAt},
+                interpreter: {name: "python", version: $python, findings: ($interpreter
+                  | map({id: .VulnerabilityID, severity: .Severity, fixed: .FixedVersion}))},
+                scanners: {trivy: "0.77.0", grype: "0.124.0", scanned_at: $image[0].CreatedAt},
                 image_archive_sha256: $archive }' > evidence/scan.json
           # Names and places of vulnerabilities only. Matched secret text never leaves the job.
           jq '{ArtifactName, CreatedAt, Metadata: {OS: .Metadata.OS}, Results: [.Results[]
@@ -286,6 +302,9 @@ jobs:
             | {VulnerabilityID, PkgName, InstalledVersion, FixedVersion, Status, Severity, Title}]}]}' \
             scan/image.json > evidence/vulnerabilities.json
           cp scan/sbom.cdx.json evidence/sbom.cdx.json
+          jq --raw-output '.interpreter | "Python \(.version):", (.findings[] | "  \(.severity) \(.id) fix=\(.fixed)")' evidence/scan.json
+          jq --raw-output '.Results[] | .Vulnerabilities[] | select(.Severity | IN("CRITICAL", "HIGH", "UNKNOWN"))
+            | "  \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) fix=\(.FixedVersion // "none")"' evidence/vulnerabilities.json
           jq --raw-output '.Results[]? | .Target as $t | .Secrets[]? | "::error::secret found: \(.RuleID) in \($t)"' \
             scan/image.json scan/source.json
           decision="$(jq --raw-output .decision evidence/scan.json)"

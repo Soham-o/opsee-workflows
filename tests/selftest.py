@@ -17,15 +17,11 @@ import tempfile
 from typing import Any
 
 import verify_evidence as v
-from test_workflow_steps import step
+from test_workflow_steps import JOBS, step
 
 BASE = "python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
 PACKAGE = (pathlib.Path(__file__).parent / "vulnerable-package.lock").read_text().strip()  # from 2019
-TRIVY = next(
-    line.split("TRIVY: ")[1].strip()
-    for line in (pathlib.Path(__file__).parents[1] / ".github/workflows/release-build.yml").read_text().splitlines()
-    if "TRIVY: " in line
-)
+SCANNERS = next(s["env"] for s in JOBS["scan"]["steps"] if s.get("id") == "scan")
 results: list[bool] = []
 
 
@@ -44,7 +40,7 @@ def scanned(image: str, content: str = "") -> tuple[int, dict[str, Any], str, li
     (work / "source").mkdir()
     (work / "source/settings.txt").write_text(f"value = {content}\n")
     sh("docker", "save", image, "--output", str(work / "scan/image.tar"))
-    code, log, _ = step("scan", work, TRIVY=TRIVY)
+    code, log, _ = step("scan", work, **SCANNERS)
     if code:
         raise SystemExit(f"the scan did not run\n{log[-2000:]}")
     code, log, _ = step("policy", work, ARCHIVE="a" * 64)

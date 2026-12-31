@@ -1,0 +1,63 @@
+name: Verify evidence
+
+# Checks the signed evidence of a published image with nothing but public read access, and shows
+# that the same evidence is refused as soon as one trusted value differs.
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service
+        type: choice
+        options: [payments, orders]
+        required: true
+      digest:
+        description: Image digest, sha256:...
+        type: string
+        required: true
+      source-commit:
+        description: Commit of the service on main
+        type: string
+        required: true
+      workflow-commit:
+        description: Reviewed commit of this repository that built it
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: verify-${{ inputs.service }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Accept the genuine evidence, refuse every variation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ inputs.service }}
+          DIGEST: ${{ inputs.digest }}
+          SOURCE: ${{ inputs.source-commit }}
+          WORKFLOW: ${{ inputs.workflow-commit }}
+        run: |
+          # Repository numbers are fixed here on purpose: a renamed or recreated repository differs.
+          case "$SERVICE" in
+            payments) id=1518236724 ;;
+            orders) id=1518237338 ;;
+            *) echo "::error::unknown service"; exit 1 ;;
+          esac
+          python tools/verify_evidence.py --image "ghcr.io/soham-o/opsee-demo-$SERVICE" --digest "$DIGEST" \
+            --repository "Soham-o/opsee-demo-$SERVICE" --repository-id "$id" \
+            --source-commit "$SOURCE" --workflow-commit "$WORKFLOW" --prove-refusals

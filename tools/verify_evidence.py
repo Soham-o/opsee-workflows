@@ -99,10 +99,14 @@ def content_problems(entry: Json, expected: Expected, predicate_type: str) -> li
     return []
 
 
-def fetch(image: str, digest: str, repository: str, predicate_type: str) -> list[Json]:
-    """Attestations with a valid signature. An empty list means there are none."""
+def fetch(image: str, digest: str, repository: str, predicate_type: str, signer: str) -> list[Json]:
+    """Attestations with a valid signature. An empty list means there are none.
+
+    A reusable workflow signs with its own identity, not the caller's. Without `--signer-workflow`,
+    gh expects a signer inside `repository` and refuses genuine evidence.
+    """
     command = ["gh", "attestation", "verify", f"oci://{image}@{digest}", "--repo", repository,
-               "--predicate-type", predicate_type, "--format", "json"]  # fmt: skip
+               "--signer-workflow", signer, "--predicate-type", predicate_type, "--format", "json"]  # fmt: skip
     try:
         run = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -156,7 +160,10 @@ def main() -> int:
     try:
         expected = Expected(args.image, args.digest, args.repository, args.repository_id, args.source_commit,
                             frozenset(args.workflow_commit), args.source_ref)  # fmt: skip
-        evidence = {n: fetch(expected.image, expected.digest, expected.repository, p) for n, p in REQUIRED.items()}
+        evidence = {
+            name: fetch(expected.image, expected.digest, expected.repository, kind, expected.workflow)
+            for name, kind in REQUIRED.items()
+        }
     except (CheckError, json.JSONDecodeError) as error:
         print(f"ERROR the check could not run: {error}")
         return 2

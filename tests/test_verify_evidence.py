@@ -137,6 +137,20 @@ def test_an_outage_is_never_reported_as_missing_or_good(
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, code, out, err))
     if outcome is v.CheckError:
         with pytest.raises(v.CheckError):
-            v.fetch("i", DIGEST, "o/app", v.SBOM)
+            v.fetch("i", DIGEST, "o/app", v.SBOM, v.WORKFLOW)
     else:
-        assert v.fetch("i", DIGEST, "o/app", v.SBOM) == outcome
+        assert v.fetch("i", DIGEST, "o/app", v.SBOM, v.WORKFLOW) == outcome
+
+
+def test_the_signer_workflow_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Found with the first real signatures: gh otherwise looks for a signer in the calling repository."""
+    seen: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, "[{}]", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    v.fetch("i", DIGEST, "o/app", v.SBOM, v.WORKFLOW)
+    assert seen[0][seen[0].index("--signer-workflow") + 1] == v.WORKFLOW
+    assert seen[0][seen[0].index("--repo") + 1] == "o/app"

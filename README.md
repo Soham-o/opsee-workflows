@@ -1,6 +1,26 @@
 # opsee-workflows
 
+> **Part of the [OP.see platform](https://github.com/Soham-o/opsee).** OP.see decides whether a build may reach production, and keeps the proof.
+>
+> | Repository | Role |
+> |---|---|
+> | [opsee](https://github.com/Soham-o/opsee) | The control plane: checks evidence, applies the policy, asks people, deploys through Git, goes back |
+> | **opsee-workflows** (you are here) | The one trusted build: test, scan, publish, sign |
+> | [opsee-demo-payments](https://github.com/Soham-o/opsee-demo-payments) | Demo service: payments |
+> | [opsee-demo-orders](https://github.com/Soham-o/opsee-demo-orders) | Demo service: orders, calls payments |
+> | [opsee-gitops](https://github.com/Soham-o/opsee-gitops) | What should run in each environment. Argo CD follows it |
+
 The reusable workflow that builds every OP.see demo service. OP.see trusts builds only from here, and only from commits that were reviewed.
+
+```mermaid
+flowchart LR
+    caller["Demo service<br/>calls this workflow<br/>at a pinned commit"] --> test["Test"] --> build["Build once"] --> scan{"Scan<br/>and policy"}
+    scan -- "critical finding or secret" --> stop["Blocked<br/>nothing published"]
+    scan -- "clear, or marked for approval" --> publish["Publish<br/>by digest"] --> sign["Sign four<br/>statements"]
+    sign --> opsee["OP.see checks<br/>every signature"]
+```
+
+Publishing and signing happen only on `main` of a service. A pull request ends after the scan.
 
 | Job | Can write | Does |
 |---|:-:|---|

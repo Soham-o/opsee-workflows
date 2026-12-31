@@ -31,6 +31,14 @@ Publishing and signing happen only on `main` of a service. A pull request ends a
 | Publish by digest | Packages | On the default branch only: checks the hash, then pushes that same image |
 | Sign evidence | Signatures | Runs no application code. Signs provenance, SBOM, test result and scan result for the published digest |
 
+## What this repository proves
+
+- **One build, one way.** The image that was tested and scanned is the one that is published; its hash is checked in between.
+- **Separate powers.** The job that signs runs no application code, and jobs that run application code cannot publish or sign.
+- **A signature alone is not trusted.** [Seven changed variants](https://github.com/Soham-o/opsee-workflows/actions/runs/52905885964) of a genuine check are refused: signer, repository, workflow commit, branch, source commit, digest, missing statement.
+- **The gate really blocks.** Every pull request here builds a vulnerable image and plants a secret; both must be refused.
+- **Pinned.** Every action and scanner is named by its full hash.
+
 ## Scan policy
 
 | Finding | Decision |

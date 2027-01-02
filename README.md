@@ -1,6 +1,26 @@
 # opsee-workflows
 
+> **Part of the [OP.see platform](https://github.com/Soham-o/opsee).** OP.see decides whether a build may reach production, and keeps the proof.
+>
+> | Repository | Role |
+> |---|---|
+> | [opsee](https://github.com/Soham-o/opsee) | The control plane: checks evidence, applies the policy, asks people, deploys through Git, goes back |
+> | **opsee-workflows** (you are here) | The one trusted build: test, scan, publish, sign |
+> | [opsee-demo-payments](https://github.com/Soham-o/opsee-demo-payments) | Demo service: payments |
+> | [opsee-demo-orders](https://github.com/Soham-o/opsee-demo-orders) | Demo service: orders, calls payments |
+> | [opsee-gitops](https://github.com/Soham-o/opsee-gitops) | What should run in each environment. Argo CD follows it |
+
 The reusable workflow that builds every OP.see demo service. OP.see trusts builds only from here, and only from commits that were reviewed.
+
+```mermaid
+flowchart LR
+    caller["Demo service<br/>calls this workflow<br/>at a pinned commit"] --> test["Test"] --> build["Build once"] --> scan{"Scan<br/>and policy"}
+    scan -- "critical finding or secret" --> stop["Blocked<br/>nothing published"]
+    scan -- "clear, or marked for approval" --> publish["Publish<br/>by digest"] --> sign["Sign four<br/>statements"]
+    sign --> opsee["OP.see checks<br/>every signature"]
+```
+
+Publishing and signing happen only on `main` of a service. A pull request ends after the scan.
 
 | Job | Can write | Does |
 |---|:-:|---|
@@ -10,6 +30,14 @@ The reusable workflow that builds every OP.see demo service. OP.see trusts build
 | Scan and policy | No | Scans the image and the source with Trivy and the Python interpreter with Grype, writes the SBOM, applies the policy. **A blocked build ends here** |
 | Publish by digest | Packages | On the default branch only: checks the hash, then pushes that same image |
 | Sign evidence | Signatures | Runs no application code. Signs provenance, SBOM, test result and scan result for the published digest |
+
+## What this repository proves
+
+- **One build, one way.** The image that was tested and scanned is the one that is published; its hash is checked in between.
+- **Separate powers.** The job that signs runs no application code, and jobs that run application code cannot publish or sign.
+- **A signature alone is not trusted.** [Seven changed variants](https://github.com/Soham-o/opsee-workflows/actions/runs/52905885964) of a genuine check are refused: signer, repository, workflow commit, branch, source commit, digest, missing statement.
+- **The gate really blocks.** Every pull request here builds a vulnerable image and plants a secret; both must be refused.
+- **Pinned.** Every action and scanner is named by its full hash.
 
 ## Scan policy
 
